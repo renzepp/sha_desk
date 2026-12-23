@@ -1,0 +1,20 @@
+name: Keep Supabase awake
+# Free Supabase projects are paused after about a week with too few database requests.
+on:
+  schedule:
+    - cron: '17 1,7,13 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Query the database
+        run: |
+          url=$(sed -n "s/^const SB_URL *= *'\(.*\)'.*/\1/p" config.js)
+          key=$(sed -n "s/^const SB_KEY *= *'\(.*\)'.*/\1/p" config.js)
+          for table in subjects assignments exam_folders; do
+            curl -fsS --retry 3 --max-time 30 -o /dev/null "$url/rest/v1/$table?select=id&limit=1" -H "apikey: $key"
+          done
