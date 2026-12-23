@@ -24,7 +24,7 @@ Browser
 
 ## Data Model
 
-All app data is stored as a single JSON object in one Supabase row. Here's the shape:
+Data is stored in the relational tables from `db/schema.sql`. In memory it is nested, roughly like this:
 
 ```json
 {
@@ -97,21 +97,20 @@ State lives in global JavaScript variables at the top of `app.js`:
 
 When you interact with the app (click something, type in a field), the JavaScript:
 1. Mutates the relevant global array/object
-2. Calls `save()` to persist to Supabase (debounced by 400ms)
+2. Calls `save()`, which writes to `localStorage` at once and syncs to Supabase 400ms later
 3. Calls the appropriate render function to update what you see
 
 ---
 
 ## Persistence
 
-Two layers of saving:
+The sync layer in `app.js` compares two flat snapshots: `cur` (what is on screen) and `_base` (what Supabase has confirmed). Any difference is a pending change.
 
-1. **Supabase** (primary) — `save()` POSTs the full JSON to a single Supabase row with `id = 'main'`. It's debounced so it doesn't fire on every keystroke.
-2. **localStorage** (backup) — after every successful Supabase save, a copy is written to `localStorage` under the key `sha-backup`.
-
-On load, the app tries Supabase first. If that fails, it falls back to `localStorage`.
-
-On page close, `navigator.sendBeacon()` fires a final save attempt even if the tab closes quickly.
+- **Every edit** writes `cur` and `_base` to `localStorage` (`sha-state-v2`). File contents go to IndexedDB (`sha-desk`), because `localStorage` only holds about 5 MB.
+- **Sync** sends only pending rows. A row counts as saved only after Supabase answers with success.
+- **Failures** are retried with a growing delay (2s up to 60s), when the network returns, and on the next visit. The indicator stays visible until the cloud has everything.
+- **On load** the cloud is merged with pending local changes, so an old cloud copy never overwrites unsaved work. If the same row was edited on two devices, the last one to sync wins.
+- **Recovery**: data from the previous version's `sha-backup`, or from another Supabase project, is kept aside and offered in a bar at the bottom.
 
 ---
 

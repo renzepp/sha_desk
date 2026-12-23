@@ -139,6 +139,9 @@ CREATE TABLE IF NOT EXISTS exam_events (
 -- We enable RLS then grant full access to the anon role.
 -- If you add auth later, tighten these policies.
 
+-- Since 30 Oct 2026 Supabase no longer exposes new tables to the API by
+-- itself, so each table also needs an explicit GRANT.
+
 DO $$
 DECLARE
   tbl text;
@@ -149,6 +152,7 @@ BEGIN
     'exam_folders', 'exam_materials', 'exam_material_links', 'exam_material_files',
     'exam_events'
   ] LOOP
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I TO anon', tbl);
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);
     -- Drop existing policy if re-running this script
     EXECUTE format(

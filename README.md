@@ -37,7 +37,7 @@ Supabase is the cloud database that saves all your notes and assignments. Here's
    - **Project URL** — looks like `https://xxxxxxxx.supabase.co` → copy this into `SB_URL`
    - **anon / public** key — a long string of letters and numbers → copy this into `SB_KEY`
 
-> **Keep `config.js` private!** Don't share it, don't send it to friends, don't post it online. It's like a password to your data.
+> `config.js` is published with the website, so only ever put the **anon / publishable** key in it, never the `service_role` / secret key. With the current database policies, anyone who has this key can read and change the data.
 
 ---
 
@@ -47,7 +47,7 @@ Supabase is the cloud database that saves all your notes and assignments. Here's
 - **Exam Prep Mode** — organize exam folders (Quiz, UTS, UAS) with study materials, source links, and a live countdown timer
 - **Exam Calendar** — see all upcoming exams in a monthly view
 - **Dark Mode** — click the 🌙 button in the top-right corner
-- **Auto-save** — your work saves automatically to Supabase as you type, with a local backup too
+- **Auto-save** — your work saves to this device as you type and syncs to Supabase; if the cloud is unreachable it keeps retrying
 - **Pin important items** — right-click any assignment to pin it to the top of the sidebar
 
 ---
@@ -59,7 +59,7 @@ Supabase is the cloud database that saves all your notes and assignments. Here's
 | `index.html` | The app's page structure (this is what you open) |
 | `styles.css` | All the visual styling and colors |
 | `app.js` | All the app logic |
-| `config.js` | **Your private** Supabase credentials — don't share! |
+| `config.js` | Supabase project URL and publishable key |
 | `config.example.js` | A blank template for `config.js` — safe to share |
 
 ---
@@ -69,13 +69,13 @@ Supabase is the cloud database that saves all your notes and assignments. Here's
 **The page opens but nothing loads / it stays on the loading screen**
 - Check that `config.js` exists and has your real credentials in it (not the placeholder text)
 
-**My data looks different / some things are missing**
-- This can happen with **Supabase free tier**: your project gets "paused" if you haven't used it for 7 days. While it's waking up, the app falls back to a local backup — which might be slightly older. Your real data is safe in Supabase; it will show up correctly on the next page load once the project is fully awake.
-- To prevent this: log into [supabase.com](https://supabase.com) occasionally and open your project to keep it active. Or upgrade to the Pro plan to disable pausing.
+**It says "cloud unreachable"**
+- Your edits are kept in this browser and sent automatically once Supabase answers. Don't clear the browser's site data before that.
+- The usual cause is a **paused Supabase project** (free projects pause after about 7 quiet days). Open the [Supabase dashboard](https://supabase.com/dashboard), select the project and click **Resume project**. It can be resumed for one year after the pause.
+- `.github/workflows/keep-supabase-awake.yml` calls the database every day to prevent this. GitHub turns scheduled workflows off after 60 days without a commit, so re-enable it in the **Actions** tab when GitHub emails you. The Pro plan never pauses.
 
-**My data disappeared**
-- The app auto-saves as you work — wait until the "saving~ 🎀" indicator disappears before closing the tab
-- Data is also backed up in your browser's local storage as a safety net
+**It says "cloud refused the save"**
+- Hover over the message to see the reason. If you made a new Supabase project, run `db/schema.sql` in its SQL Editor first.
 
 **I want to use it on a different computer**
 - Copy the whole `sha_desk` folder to the other computer, including your `config.js`

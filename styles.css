@@ -114,6 +114,8 @@ header{position:relative;z-index:10;display:flex;align-items:center;padding:.85r
 .icon-btn:hover{background:var(--pkd);border-color:var(--pkm);color:var(--pk);}
 #save-indicator{position:fixed;bottom:1rem;right:1rem;font-size:.7rem;font-weight:700;color:var(--pk);opacity:0;transition:opacity .4s;z-index:999;background:var(--pkd);border:1.5px solid var(--bdr);border-radius:99px;padding:.2rem .75rem;pointer-events:none;}
 #save-indicator.show{opacity:1;}
+#save-indicator.failed{background:#fde8e8;color:#c93f3f;border-color:#f9b0b0;pointer-events:auto;cursor:pointer;}
+#recover-bar{position:fixed;left:50%;bottom:3.2rem;transform:translateX(-50%);width:max-content;max-width:92vw;display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;justify-content:center;z-index:998;background:var(--pkd);color:var(--td);border:1.5px solid var(--bdr);border-radius:16px;padding:.7rem 1rem;font-size:.8rem;box-shadow:0 6px 24px var(--shd);}
 /* ─── APP LAYOUT ───────────────────────────────────── */
 .app{position:relative;z-index:1;display:flex;flex:1;height:calc(100vh - 68px);}
 /* ─── SIDEBAR ──────────────────────────────────────── */

@@ -11,7 +11,7 @@ const STATUSES  = [
   {k:'submitted',  l:'Submitted',   d:'#5ec47e', ac:'a-submitted'},
 ];
 const EXAM_TYPES = {quiz1:'Quiz 1',quiz2:'Quiz 2',quiz3:'Quiz 3',quiz4:'Quiz 4',quiz5:'Quiz 5',quiz6:'Quiz 6',uts:'UTS',uas:'UAS'};
-// SB_URL and SB_KEY are loaded from config.js
+// SB_URL and SB_KEY are loaded from config.js (the only place to change them)
 
 /* ═══════════════════════════════════════════════
    STATE
@@ -110,155 +110,475 @@ function _normalizeSubject(s) {
 }
 
 /* ═══════════════════════════════════════════════
-   SUPABASE — RELATIONAL DB LAYER
-   Replaces the old single-blob approach with targeted
-   per-record reads and writes via snapshot diffing.
+   SUPABASE — SYNC LAYER
+
+   Three copies of the data are kept as flat "snapshots"
+   (table → id → row):
+     cur    what is on screen            (_buildSnap())
+     _base  what Supabase has confirmed  (only updated after a 2xx)
+     cloud  what Supabase returned on this load
+
+   Anything that differs between cur and _base is "pending". cur and
+   _base are both written to localStorage on every save(), so pending
+   edits survive a reload, a crash or a paused Supabase project, and
+   are sent as soon as the project answers again.
+
+   File contents (base64) are too big for localStorage, so they live
+   in IndexedDB and are only sent or fetched one file at a time.
 ═══════════════════════════════════════════════ */
 
-// ── Low-level HTTP helpers ───────────────────────────────────────
-const _H  = () => ({ apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY });
-const _HJ = () => ({ ...(_H()), 'Content-Type': 'application/json' });
+// Parents come before children: upserts run top → bottom, deletes bottom → top.
+// cols: column → default ('' / false / 0, or null when the column is nullable)
+const TABLES = [
+  { k: 'subjects',      t: 'subjects',            cols: { name: '', icon: '📚', drive_link: null, position: 0 } },
+  { k: 'assignments',   t: 'assignments',         parent: 'subjects',      fk: 'subject_id',    cols: { subject_id: '', name: '', icon: '🎀', status: 'untouched', start_date: null, due_date: null, due_time: null, submit_link: '', submitted: false, notes: '', pinned: false, position: 0 } },
+  { k: 'examFolders',   t: 'exam_folders',        parent: 'subjects',      fk: 'subject_id',    cols: { subject_id: '', exam_type: 'quiz1', name: '', icon: '📖', exam_date: null, exam_time: null, exam_room: '', main_source: '', ppt_link: '', exam_collections: '', notes: '', position: 0 } },
+  { k: 'tasks',         t: 'tasks',               parent: 'assignments',   fk: 'assignment_id', cols: { assignment_id: '', label: '', done: false, position: 0 } },
+  { k: 'examMaterials', t: 'exam_materials',      parent: 'examFolders',   fk: 'folder_id',     cols: { folder_id: '', name: '', done: false, position: 0 } },
+  { k: 'examEvents',    t: 'exam_events',         parent: 'examFolders',   fk: 'folder_id',     cols: { folder_id: '', date: null, time: null, room: '' } },
+  { k: 'aLinks',        t: 'assignment_links',    parent: 'assignments',   fk: 'assignment_id', cols: { assignment_id: '', category: '', url: '' } },
+  { k: 'tLinks',        t: 'task_links',          parent: 'tasks',         fk: 'task_id',       cols: { task_id: '', url: '' } },
+  { k: 'mLinks',        t: 'exam_material_links', parent: 'examMaterials', fk: 'material_id',   cols: { material_id: '', url: '' } },
+  { k: 'aFiles',        t: 'assignment_files',    parent: 'assignments',   fk: 'assignment_id', cols: { assignment_id: '', category: '', name: '', type: '' }, file: true },
+  { k: 'tPhotos',       t: 'task_photos',         parent: 'tasks',         fk: 'task_id',       cols: { task_id: '' }, file: true },
+  { k: 'mFiles',        t: 'exam_material_files', parent: 'examMaterials', fk: 'material_id',   cols: { material_id: '', name: '', type: '' }, file: true },
+];
+const TBL = Object.fromEntries(TABLES.map(d => [d.k, d]));
+const STATE_KEY = 'sha-state-v2', RECOVER_KEY = 'sha-recover', OLD_KEY = 'sha-backup';
 
-async function _sbGet(path) {
-  const r = await fetch(`${SB_URL}/rest/v1/${path}`, { headers: _H() });
-  if (!r.ok) throw new Error(`GET ${path} → ${r.status}`);
-  return r.json();
+const _emptySnap = () => Object.fromEntries(TABLES.map(d => [d.k, {}]));
+const _copySnap  = s => Object.fromEntries(TABLES.map(d => [d.k, { ...((s && s[d.k]) || {}) }]));
+const _same      = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function _normRow(def, row) {
+  const out = {};
+  for (const [c, dflt] of Object.entries(def.cols)) out[c] = row[c] == null || row[c] === '' ? dflt : row[c];
+  return out;
 }
-async function _sbUpsert(table, record) {
-  const r = await fetch(`${SB_URL}/rest/v1/${table}`, {
-    method: 'POST',
-    headers: { ..._HJ(), Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body: JSON.stringify(record),
+
+let _base = _emptySnap();
+let _connected = false;   // true once this page has merged with the cloud
+let _localOk   = true;    // false when the browser refused to store the local copy
+let _syncing = false, _syncAgain = false, _retryT = null, _fails = 0, _lastPull = 0;
+let _reading = 0;         // files currently being read from disk
+
+// ── File contents: memory → IndexedDB → Supabase ─────────────────
+const _fileData = new Map();
+let _idbP = null;
+function _idb() {
+  if (!_idbP) _idbP = new Promise((res, rej) => {
+    const rq = indexedDB.open('sha-desk', 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore('files');
+    rq.onsuccess = () => res(rq.result);
+    rq.onerror = () => rej(rq.error);
   });
-  if (!r.ok) throw new Error(`UPSERT ${table} → ${r.status}: ${await r.text()}`);
+  return _idbP;
 }
-async function _sbDelete(table, filter) {
-  const r = await fetch(`${SB_URL}/rest/v1/${table}?${filter}`, {
-    method: 'DELETE',
-    headers: _H(),
+async function _idbDo(rw, fn) {
+  const db = await _idb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction('files', rw ? 'readwrite' : 'readonly');
+    const rq = fn(tx.objectStore('files'));
+    tx.oncomplete = () => res(rq && rq.result);
+    tx.onerror = tx.onabort = () => rej(tx.error);
   });
-  // 404 = already gone (e.g. cascade deleted) — not an error
-  if (!r.ok && r.status !== 404) throw new Error(`DELETE ${table} → ${r.status}`);
 }
-
-// ── Load from new relational tables ─────────────────────────────
-async function loadDB() {
-  try {
-    // Single query — PostgREST embeds all child rows automatically
-    const select = '*,assignments(*,assignment_files(*),assignment_links(*),tasks(*,task_links(*),task_photos(*))),exam_folders(*,exam_materials(*,exam_material_links(*),exam_material_files(*)),exam_events(*))';
-    const rows = await _sbGet(`subjects?select=${select}&order=position`);
-
-    subjects = rows.map(row => {
-      const openState = _getOpenState();
-      return {
-        id:        row.id,
-        name:      row.name       || 'Untitled',
-        icon:      row.icon       || '📚',
-        driveLink: row.drive_link || null,
-        open:      openState[row.id] !== undefined ? openState[row.id] : true,
-        assignments: (row.assignments || [])
-          .sort((a, b) => a.position - b.position)
-          .map(_mapAssignment),
-        exams: (row.exam_folders || [])
-          .sort((a, b) => a.position - b.position)
-          .map(_mapExamFolder),
-      };
+const _stored = new Set();
+function _keepFile(id, data) {
+  if (!data || _stored.has(id)) return Promise.resolve();
+  _fileData.set(id, data); _stored.add(id);
+  return _idbDo(true, s => s.put(data, id)).catch(e => {
+    _stored.delete(id); _localOk = false;
+    console.error('could not keep file on this device:', e);
+  });
+}
+async function _localFile(id) {
+  if (_fileData.has(id)) return _fileData.get(id);
+  const d = await _idbDo(false, s => s.get(id)).catch(() => null);
+  if (d) { _fileData.set(id, d); _stored.add(id); }
+  return d || null;
+}
+async function _getFile(def, id) {
+  const local = await _localFile(id);
+  if (local) return local;
+  const rows = await (await _sb(`${def.t}?id=eq.${encodeURIComponent(id)}&select=data`, { timeout: 120000 })).json();
+  const d = rows[0] && rows[0].data;
+  if (d) _keepFile(id, d);
+  return d || null;
+}
+function _eachFile(list, fn) {
+  list.forEach(s => {
+    (s.assignments || []).forEach(a => {
+      [a.materialFiles, a.questionFiles, a.folderAttachments].forEach(fs => (fs || []).forEach(f => fn(f, TBL.aFiles)));
+      (a.tasks || []).forEach(t => (t.photos || []).forEach(p => fn(p, TBL.tPhotos)));
     });
+    (s.exams || []).forEach(f => (f.materiList || []).forEach(m => (m.files || []).forEach(fl => fn(fl, TBL.mFiles))));
+  });
+}
+// Run cb with the file's contents, fetching them first when needed.
+async function _withFile(f, cb) {
+  try {
+    if (!f.data) {
+      let def = TBL.aFiles; _eachFile(subjects, (x, d) => { if (x.id === f.id) def = d; });
+      f.data = await _getFile(def, f.id);
+    }
+    if (!f.data) throw new Error('file has no contents');
+    cb(f);
+  } catch (e) { console.error('open file error:', e); alert('Could not load this file right now~ check your connection and try again 🥺'); }
+}
+async function _loadPhotos() {
+  const todo = [];
+  _eachFile(subjects, (f, def) => { if (def === TBL.tPhotos && !f.data) todo.push(f); });
+  if (!todo.length) return;
+  let got = 0;
+  await Promise.all([0, 1, 2, 3].map(async () => {
+    while (todo.length) {
+      const f = todo.shift();
+      try { f.data = await _getFile(TBL.tPhotos, f.id); if (f.data) got++; } catch (e) { console.warn('photo not loaded yet:', e); }
+    }
+  }));
+  if (got) _whenIdle(_renderCurrent);
+}
 
-    // Flatten exam_events from all folders into the global examEvents array
-    examEvents = [];
-    rows.forEach(s => {
-      (s.exam_folders || []).forEach(f => {
-        (f.exam_events || []).forEach(ev => {
-          examEvents.push({ id: ev.id, folderId: ev.folder_id, date: ev.date, time: ev.time || null, room: ev.room || '' });
-        });
+// ── HTTP ─────────────────────────────────────────────────────────
+async function _sb(path, { method = 'GET', body, prefer, timeout = 30000 } = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeout);
+  const headers = { apikey: SB_KEY, Authorization: 'Bearer ' + SB_KEY };
+  if (body)   headers['Content-Type'] = 'application/json';
+  if (prefer) headers.Prefer = prefer;
+  try {
+    const r = await fetch(`${SB_URL}/rest/v1/${path}`, {
+      method, headers, body, signal: ctl.signal,
+      // lets a small last-second save finish after the tab is closed
+      keepalive: document.visibilityState === 'hidden' && !!body && body.length < 15000,
+    });
+    if (!r.ok) {
+      const text = await r.text();
+      const err = new Error(`${method} ${path.split('?')[0]} → ${r.status}: ${text}`);
+      err.status = r.status;
+      try { err.code = JSON.parse(text).code; } catch (e) {}
+      throw err;
+    }
+    return r;
+  } finally { clearTimeout(timer); }
+}
+
+// ── State ⇄ flat snapshot ────────────────────────────────────────
+function _buildSnap(subs = subjects, events = examEvents) {
+  const snap = _emptySnap();
+  const put = (k, id, row) => { if (id) snap[k][id] = _normRow(TBL[k], row); };
+  subs.forEach((s, si) => {
+    put('subjects', s.id, { name: s.name, icon: s.icon, drive_link: s.driveLink, position: si });
+    (s.assignments || []).forEach((a, ai) => {
+      put('assignments', a.id, { subject_id: s.id, name: a.name, icon: a.icon, status: a.status, start_date: a.startDate, due_date: a.dueDate, due_time: a.dueTime, submit_link: a.submitLink, submitted: !!a.submitted, notes: a.notes, pinned: !!a.pinned, position: ai });
+      [['material', a.materialFiles, a.materialLinks], ['question', a.questionFiles, a.questionLinks], ['folder', a.folderAttachments, a.folderLinks]].forEach(([category, files, links]) => {
+        (files || []).forEach(f => put('aFiles', f.id, { assignment_id: a.id, category, name: f.name, type: f.type }));
+        (links || []).forEach(l => put('aLinks', l.id, { assignment_id: a.id, category, url: l.url }));
+      });
+      (a.tasks || []).forEach((t, ti) => {
+        put('tasks', t.id, { assignment_id: a.id, label: t.label, done: !!t.done, position: ti });
+        (t.links  || []).forEach(l => put('tLinks', l.id, { task_id: t.id, url: l.url }));
+        (t.photos || []).forEach(p => put('tPhotos', p.id, { task_id: t.id }));
       });
     });
+    (s.exams || []).forEach((f, fi) => {
+      put('examFolders', f.id, { subject_id: s.id, exam_type: f.examType, name: f.name, icon: f.icon, exam_date: f.examDate, exam_time: f.examTime, exam_room: f.examRoom, main_source: f.mainSource, ppt_link: f.pptLink, exam_collections: f.examCollections, notes: f.notes, position: fi });
+      (f.materiList || []).forEach((m, mi) => {
+        put('examMaterials', m.id, { folder_id: f.id, name: m.name, done: !!m.done, position: mi });
+        (m.links || []).forEach(l  => put('mLinks', l.id,  { material_id: m.id, url: l.url }));
+        (m.files || []).forEach(fl => put('mFiles', fl.id, { material_id: m.id, name: fl.name, type: fl.type }));
+      });
+    });
+  });
+  // An event whose exam folder was deleted can never be stored (foreign key)
+  events.forEach(ev => { if (snap.examFolders[ev.folderId]) put('examEvents', ev.id, { folder_id: ev.folderId, date: ev.date, time: ev.time, room: ev.room }); });
+  return snap;
+}
 
-    _snap = _buildSnap();
-    _saveLocalBackup();
-  } catch (e) {
-    console.warn('loadDB error — falling back to localStorage:', e);
-    _loadFromLocalBackup();
+// Rebuild the nested state. Objects that are already on screen are updated
+// in place, so open pages keep pointing at live data.
+function _applySnap(snap) {
+  const old = new Map();
+  subjects.forEach(s => {
+    old.set(s.id, s);
+    (s.assignments || []).forEach(a => { old.set(a.id, a); (a.tasks || []).forEach(t => old.set(t.id, t)); });
+    (s.exams || []).forEach(f => { old.set(f.id, f); (f.materiList || []).forEach(m => old.set(m.id, m)); });
+  });
+  const live = (id, props) => Object.assign(old.get(id) || {}, { id }, props);
+  const kids = (k, pid) => {
+    const def = TBL[k], rows = Object.entries(snap[k]).filter(([, r]) => r[def.fk] === pid).map(([id, r]) => ({ id, ...r }));
+    return 'position' in def.cols ? rows.sort((a, b) => a.position - b.position) : rows;
+  };
+  const file = f => ({ id: f.id, name: f.name, type: f.type, data: _fileData.get(f.id) || null });
+  const link = l => ({ id: l.id, url: l.url });
+  const openState = _getOpenState();
+  subjects = Object.entries(snap.subjects).map(([id, r]) => ({ id, ...r })).sort((a, b) => a.position - b.position).map(s => live(s.id, {
+    name: s.name || 'Untitled', icon: s.icon, driveLink: s.drive_link,
+    open: openState[s.id] !== undefined ? openState[s.id] : true,
+    assignments: kids('assignments', s.id).map(a => {
+      const files = kids('aFiles', a.id), links = kids('aLinks', a.id);
+      const F = c => files.filter(f => f.category === c).map(file), L = c => links.filter(l => l.category === c).map(link);
+      return live(a.id, {
+        name: a.name, icon: a.icon, status: a.status, submitted: a.submitted, submitLink: a.submit_link, notes: a.notes,
+        startDate: a.start_date, dueDate: a.due_date, dueTime: a.due_time, pinned: a.pinned,
+        materialFiles: F('material'), materialLinks: L('material'), questionFiles: F('question'), questionLinks: L('question'),
+        folderAttachments: F('folder'), folderLinks: L('folder'),
+        tasks: kids('tasks', a.id).map((t, i) => live(t.id, {
+          number: i + 1, label: t.label, done: t.done, links: kids('tLinks', t.id).map(link),
+          photos: kids('tPhotos', t.id).map(p => ({ id: p.id, data: _fileData.get(p.id) || null })),
+        })),
+      });
+    }),
+    exams: kids('examFolders', s.id).map(f => live(f.id, {
+      examType: f.exam_type, name: f.name, icon: f.icon, examDate: f.exam_date, examTime: f.exam_time, examRoom: f.exam_room,
+      mainSource: f.main_source, pptLink: f.ppt_link, examCollections: f.exam_collections, notes: f.notes,
+      materiList: kids('examMaterials', f.id).map(m => live(m.id, { name: m.name, done: m.done, links: kids('mLinks', m.id).map(link), files: kids('mFiles', m.id).map(file) })),
+    })),
+  }));
+  examEvents = Object.entries(snap.examEvents).map(([id, e]) => ({ id, folderId: e.folder_id, date: e.date, time: e.time, room: e.room }));
+}
+
+// Remove rows whose parent is missing (parents are always checked first).
+function _dropOrphans(snap) {
+  TABLES.forEach(d => { if (d.parent) for (const [id, r] of Object.entries(snap[d.k])) if (!snap[d.parent][r[d.fk]]) delete snap[d.k][id]; });
+  return snap;
+}
+// Copy rows onto snap, bringing back their parents from `from` when needed.
+function _overlayRow(snap, from, k, id) {
+  const d = TBL[k], row = from[k][id];
+  snap[k][id] = row;
+  if (d.parent && !snap[d.parent][row[d.fk]] && from[d.parent][row[d.fk]]) _overlayRow(snap, from, d.parent, row[d.fk]);
+}
+// cloud + whatever was changed on this device since `base`
+function _merge(cloud, cur, base) {
+  const out = _copySnap(cloud);
+  TABLES.forEach(({ k }) => {
+    for (const id of Object.keys(base[k])) if (!cur[k][id]) delete out[k][id];
+  });
+  TABLES.forEach(({ k }) => {
+    for (const id of Object.keys(cur[k])) if (!base[k][id] || !_same(cur[k][id], base[k][id])) _overlayRow(out, cur, k, id);
+  });
+  return _dropOrphans(out);
+}
+const _hasPending = () => { const cur = _buildSnap(); return TABLES.some(({ k }) => !_same(cur[k], _base[k]) && (Object.keys(_base[k]).some(id => !cur[k][id]) || Object.keys(cur[k]).some(id => !_same(cur[k][id], _base[k][id])))); };
+
+// ── Local copy ───────────────────────────────────────────────────
+function _readLocal(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
+function _saveLocal() {
+  _eachFile(subjects, f => { if (f.data) _keepFile(f.id, f.data); });
+  try {
+    localStorage.setItem(STATE_KEY, JSON.stringify({ url: SB_URL, cur: _buildSnap(), base: _base }));
+    _localOk = true;
+  } catch (e) { _localOk = false; console.error('local copy failed:', e); }
+}
+// Put aside data we must not lose but should not push without asking.
+function _stash(snap) {
+  const prev = _readLocal(RECOVER_KEY), out = _copySnap(prev);
+  TABLES.forEach(({ k }) => Object.assign(out[k], snap[k]));
+  localStorage.setItem(RECOVER_KEY, JSON.stringify(out));
+}
+// The previous version of the app kept everything, files included, under
+// `sha-backup`, and could overwrite it. Move it somewhere safe, once.
+async function _importOldBackup() {
+  const raw = localStorage.getItem(OLD_KEY);
+  if (!raw) return;
+  try {
+    const d = JSON.parse(raw);
+    const subs = (d.subjects || []).map(_normalizeSubject);
+    const files = []; _eachFile(subs, f => { if (f.data) files.push(f); });
+    await _idbDo(true, s => s.put(raw, 'old-backup-raw'));
+    for (const f of files) await _idbDo(true, s => s.put(f.data, f.id));
+    localStorage.removeItem(OLD_KEY);  // frees the 5 MB quota; full copy is in IndexedDB
+    try { _stash(_buildSnap(subs, d.examEvents || [])); }
+    catch (e) { localStorage.setItem(OLD_KEY, raw); throw e; }
+  } catch (e) { console.error('old backup left untouched:', e); }
+}
+
+// ── Pull ─────────────────────────────────────────────────────────
+async function _pullTable(def) {
+  const rows = {};
+  for (let offset = 0; ;) {
+    const r = await _sb(`${def.t}?select=id,${Object.keys(def.cols).join(',')}&order=created_at,id&limit=1000&offset=${offset}`, { prefer: 'count=exact' });
+    const page = await r.json();
+    page.forEach(row => { rows[row.id] = _normRow(def, row); });
+    offset += page.length;
+    const total = parseInt((r.headers.get('content-range') || '').split('/')[1], 10);
+    if (!page.length || (isNaN(total) ? page.length < 1000 : offset >= total)) return rows;
+  }
+}
+async function _pull() {
+  const res = await Promise.all(TABLES.map(_pullTable));
+  const cloud = _dropOrphans(Object.fromEntries(TABLES.map((d, i) => [d.k, res[i]])));
+  // A cloud that is suddenly empty (new project, missing policy) must not wipe this device
+  if (!Object.keys(cloud.subjects).length && Object.keys(_base.subjects).length) _stash(_buildSnap());
+  const before = _buildSnap();
+  const merged = _merge(cloud, before, _base);
+  _base = cloud;
+  _connected = true; _lastPull = Date.now();
+  const changed = !_same(before, merged);
+  if (changed) _applySnap(merged);
+  _saveLocal();
+  return changed;
+}
+
+// ── Push ─────────────────────────────────────────────────────────
+async function _push() {
+  for (let round = 0; round < 20; round++) {
+    const cur = _buildSnap();
+    const ups  = d => Object.keys(cur[d.k]).filter(id => !_same(cur[d.k][id], _base[d.k][id]));
+    const dels = d => Object.keys(_base[d.k]).filter(id => !cur[d.k][id]);
+    if (!TABLES.some(d => ups(d).length || dels(d).length)) return;
+
+    let firstErr = null;
+    const attempt = async (d, ids, fn) => {
+      try { await fn(); }
+      catch (e) {
+        // Parent was deleted from another device: forget it so it is sent again
+        if (e.code === '23503' && d.parent) ids.forEach(id => { if (cur[d.k][id]) delete _base[d.parent][cur[d.k][id][d.fk]]; });
+        if (!e.status || e.status >= 500 || e.status === 429) throw e;   // server unreachable: stop, retry later
+        firstErr = firstErr || e;                                        // this row was refused: carry on with the rest
+      }
+    };
+
+    // Upserts first: an item moved out of a deleted subject must leave it
+    // before the delete cascades.
+    for (const d of TABLES) {
+      const ids = ups(d), size = d.file ? 1 : 200;
+      for (let i = 0; i < ids.length; i += size) {
+        const part = ids.slice(i, i + size);
+        await attempt(d, part, async () => {
+          let rows = part.map(id => ({ id, ...cur[d.k][id] }));
+          if (d.file && !_base[d.k][part[0]]) {
+            const data = await _localFile(part[0]);
+            if (!data) throw Object.assign(new Error(`contents of file "${rows[0].name || part[0]}" are missing on this device`), { status: 400 });
+            rows[0].data = data;
+          }
+          const partial = d.file && _base[d.k][part[0]];
+          if (partial) await _sb(`${d.t}?id=eq.${encodeURIComponent(part[0])}`, { method: 'PATCH', body: JSON.stringify(cur[d.k][part[0]]), prefer: 'return=minimal' });
+          else await _sb(d.t, { method: 'POST', body: JSON.stringify(rows), prefer: 'resolution=merge-duplicates,return=minimal', timeout: d.file ? 180000 : 30000 });
+          part.forEach(id => { _base[d.k][id] = cur[d.k][id]; });
+        });
+      }
+    }
+    if (!firstErr) for (const d of [...TABLES].reverse()) {
+      const ids = dels(d);
+      for (let i = 0; i < ids.length; i += 100) {
+        const part = ids.slice(i, i + 100);
+        await attempt(d, [], async () => {
+          await _sb(`${d.t}?id=in.(${part.map(id => encodeURIComponent(`"${id}"`)).join(',')})`, { method: 'DELETE' });
+          part.forEach(id => { delete _base[d.k][id]; });
+        });
+      }
+    }
+    _saveLocal();
+    if (firstErr) throw firstErr;
   }
 }
 
-function _mapAssignment(row) {
-  const files  = row.assignment_files  || [];
-  const links  = row.assignment_links  || [];
-  const tasks  = row.tasks             || [];
-  return {
-    id:                row.id,
-    name:              row.name        || '',
-    icon:              row.icon        || '🎀',
-    status:            row.status      || 'untouched',
-    submitted:         !!row.submitted,
-    submitLink:        row.submit_link || '',
-    notes:             row.notes       || '',
-    startDate:         row.start_date  || null,
-    dueDate:           row.due_date    || null,
-    dueTime:           row.due_time    || null,
-    pinned:            !!row.pinned,
-    materialFiles:     files.filter(f => f.category === 'material').map(f => ({ id: f.id, name: f.name, data: f.data, type: f.type || '' })),
-    materialLinks:     links.filter(l => l.category === 'material').map(l => ({ id: l.id, url: l.url })),
-    questionFiles:     files.filter(f => f.category === 'question').map(f => ({ id: f.id, name: f.name, data: f.data, type: f.type || '' })),
-    questionLinks:     links.filter(l => l.category === 'question').map(l => ({ id: l.id, url: l.url })),
-    folderAttachments: files.filter(f => f.category === 'folder').map(f => ({ id: f.id, name: f.name, data: f.data, type: f.type || '' })),
-    folderLinks:       links.filter(l => l.category === 'folder').map(l => ({ id: l.id, url: l.url })),
-    tasks:             tasks.sort((a, b) => a.position - b.position).map((t, i) => ({
-      id:     t.id,
-      number: i + 1,
-      label:  t.label || '',
-      done:   !!t.done,
-      links:  (t.task_links  || []).map(l => ({ id: l.id, url: l.url })),
-      photos: (t.task_photos || []).map(p => ({ id: p.id, data: p.data })),
-    })),
-  };
-}
-
-function _mapExamFolder(row) {
-  return {
-    id:              row.id,
-    examType:        row.exam_type        || 'quiz1',
-    name:            row.name             || '',
-    icon:            row.icon             || '📖',
-    examDate:        row.exam_date        || null,
-    examTime:        row.exam_time        || null,
-    examRoom:        row.exam_room        || '',
-    mainSource:      row.main_source      || '',
-    pptLink:         row.ppt_link         || '',
-    examCollections: row.exam_collections || '',
-    notes:           row.notes            || '',
-    materiList: (row.exam_materials || [])
-      .sort((a, b) => a.position - b.position)
-      .map(m => ({
-        id:    m.id,
-        name:  m.name || '',
-        done:  !!m.done,
-        links: (m.exam_material_links || []).map(l => ({ id: l.id, url: l.url })),
-        files: (m.exam_material_files || []).map(f => ({ id: f.id, name: f.name, data: f.data, type: f.type || '' })),
-      })),
-  };
-}
-
-// ── Local backup ─────────────────────────────────────────────────
-function _saveLocalBackup() {
-  try { localStorage.setItem('sha-backup', JSON.stringify({ subjects, examEvents })); } catch(e) {}
-}
-function _loadFromLocalBackup() {
+// One sync at a time; failures are retried until they succeed.
+async function _sync(pull) {
+  if (_syncing) { _syncAgain = true; return; }
+  _syncing = true; _syncAgain = false;
+  clearTimeout(_retryT);
   try {
-    const bk = localStorage.getItem('sha-backup');
-    if (!bk) return;
-    const d = JSON.parse(bk);
-    if (d && Array.isArray(d.subjects)) {
-      subjects   = d.subjects.map(_normalizeSubject);
-      examEvents = Array.isArray(d.examEvents)
-        ? d.examEvents.filter(ev => ev && ev.folderId && ev.date)
-        : [];
-      _snap = _buildSnap();
-      console.log('Loaded from local backup~');
+    if ((!_connected || pull) && !_busy()) {
+      if (await _pull()) _whenIdle(_renderCurrent);
+      _loadPhotos(); _offerRecovery();
     }
-  } catch(e) { console.error('backup load error:', e); }
+    if (_connected) await _push();
+    _fails = 0;
+    if (_connected) _setStatus('saved'); else _retryT = setTimeout(_sync, 1500); // user is typing; merge when idle
+  } catch (e) {
+    console.error('sync error:', e);
+    _saveLocal();
+    _fails++;
+    _retryT = setTimeout(_sync, Math.min(60000, 2000 * 2 ** (_fails - 1)));
+    _setStatus('failed', e);
+  } finally {
+    _syncing = false;
+    if (_syncAgain && !_fails) _sync();
+  }
+}
+
+function save() {
+  _saveLocal();
+  _setStatus('saving');
+  clearTimeout(_saveT);
+  _saveT = setTimeout(_sync, 400);
+}
+
+// ── Save status (bottom-right) — only says "saved" after Supabase confirmed ──
+function _setStatus(st, err) {
+  const ind = document.getElementById('save-indicator'); if (!ind) return;
+  if (st === 'saved' && ind.dataset.st === undefined) return;   // nothing was being saved
+  clearTimeout(ind._t);
+  const refused = err && err.status >= 400 && err.status < 500;
+  ind.textContent = st === 'saving' ? 'saving~ 🎀' : st === 'saved' ? 'saved ✓ 🎀'
+    : !_localOk ? '⚠️ NOT saved — keep this tab open! tap to retry'
+    : refused ? '⚠️ cloud refused the save — kept on this device. tap to retry'
+    : '☁️ cloud unreachable — kept on this device, retrying. tap to retry';
+  ind.title = err ? err.message : '';
+  ind.dataset.st = st;
+  ind.classList.toggle('failed', st === 'failed');
+  ind.classList.add('show');
+  if (st === 'saved') ind._t = setTimeout(() => { ind.classList.remove('show'); delete ind.dataset.st; }, 1800);
+}
+document.getElementById('save-indicator').addEventListener('click', () => { _setStatus('saving'); _sync(); });
+
+// ── Rendering after a merge ──────────────────────────────────────
+function _busy() {
+  const el = document.activeElement;
+  return _reading > 0
+    || !!(el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) && el.type !== 'file')
+    || !!document.querySelector('.modal-overlay:not(.hidden)');
+}
+function _whenIdle(fn) { _busy() ? setTimeout(() => _whenIdle(fn), 1000) : fn(); }
+function _renderCurrent() {
+  renderSidebar();
+  if (mode === 'hw') getHW(activeSid, activeAid) ? renderHW() : renderEmpty();
+  else getEF(activeESid, activeEFid) ? renderExam() : renderEmpty();
+}
+
+// ── Offer data that exists only in this browser ──────────────────
+function _offerRecovery() {
+  const old = _readLocal(RECOVER_KEY);
+  if (!old || document.getElementById('recover-bar')) return;
+  const cur = _buildSnap(), todo = [];
+  TABLES.forEach(({ k }) => Object.keys(old[k] || {}).forEach(id => { if (!_same(old[k][id], cur[k][id])) todo.push([k, id]); }));
+  if (!todo.length) { localStorage.removeItem(RECOVER_KEY); return; }
+  const bar = document.createElement('div'); bar.id = 'recover-bar';
+  bar.innerHTML = `<span>🎀 This browser has <strong>${todo.length}</strong> item(s) that are missing or different in the cloud. Restore them? (this browser's version wins)</span>`;
+  const btn = (label, cls, fn) => { const b = document.createElement('button'); b.className = cls; b.textContent = label; b.addEventListener('click', fn); bar.appendChild(b); };
+  btn('restore', 'btn-ok', async () => {
+    const before = _buildSnap(), next = _copySnap(before);
+    await _idbDo(true, s => s.put(JSON.stringify(before), 'before-restore')).catch(() => {});
+    todo.forEach(([k, id]) => _overlayRow(next, old, k, id));
+    for (const d of TABLES) if (d.file) for (const id of Object.keys(next[d.k])) await _localFile(id);
+    _applySnap(_dropOrphans(next)); save();
+    localStorage.removeItem(RECOVER_KEY); bar.remove(); _renderCurrent();
+  });
+  btn('later', 'btn-cancel', () => bar.remove());
+  btn('discard', 'btn-cancel', () => { if (confirm('Discard this browser\'s older copy? This cannot be undone.')) { localStorage.removeItem(RECOVER_KEY); bar.remove(); } });
+  document.body.appendChild(bar);
+}
+
+// ── Load ─────────────────────────────────────────────────────────
+async function loadDB() {
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); // ask the browser not to evict our copy
+  await _importOldBackup();
+  let st = _readLocal(STATE_KEY);
+  if (st && st.url !== SB_URL) { localStorage.removeItem(STATE_KEY); _stash(st.cur); st = null; } // Supabase project was switched
+  const start = st || (r => r && { cur: r, base: r })(_readLocal(RECOVER_KEY));
+  if (start) {
+    const cur = _copySnap(start.cur);
+    for (const d of TABLES) if (d.file) for (const id of Object.keys(cur[d.k])) await _localFile(id);
+    _base = _copySnap(start.base);
+    _applySnap(cur);
+  }
+  // Give the cloud a few seconds, then open with the local copy; the sync keeps retrying
+  const first = _sync();
+  if (start) await Promise.race([first, new Promise(r => setTimeout(r, 4000))]);
+  else await first;
 }
 
 // ── Sidebar open state (UI-only, stored in localStorage) ─────────
@@ -271,170 +591,14 @@ function _saveOpenState() {
   try { localStorage.setItem('sha-open', JSON.stringify(state)); } catch(e) {}
 }
 
-// ── Snapshot-diff save system ────────────────────────────────────
-// _snap holds the flat record state as last confirmed saved to Supabase.
-// On each save(), we diff current state against _snap and only send
-// what actually changed (upserts for new/modified, deletes for removed).
-let _snap = null;
-
-function _buildSnap() {
-  const snap = {
-    subjects: {}, assignments: {}, tasks: {},
-    examFolders: {}, examMaterials: {}, examEvents: {},
-    aFiles: {}, aLinks: {}, tLinks: {}, tPhotos: {}, mLinks: {}, mFiles: {},
-  };
-  subjects.forEach((s, si) => {
-    snap.subjects[s.id] = { name: s.name, icon: s.icon, drive_link: s.driveLink || null, position: si };
-    (s.assignments || []).forEach((a, ai) => {
-      snap.assignments[a.id] = { subject_id: s.id, name: a.name, icon: a.icon || '🎀', status: a.status || 'untouched', start_date: a.startDate || null, due_date: a.dueDate || null, due_time: a.dueTime || null, submit_link: a.submitLink || '', submitted: !!a.submitted, notes: a.notes || '', pinned: !!a.pinned, position: ai };
-      (a.materialFiles     || []).forEach(f => { if (f.id) snap.aFiles[f.id] = { assignment_id: a.id, category: 'material', name: f.name, data: f.data, type: f.type || '' }; });
-      (a.materialLinks     || []).forEach(l => { if (l.id) snap.aLinks[l.id] = { assignment_id: a.id, category: 'material', url: l.url }; });
-      (a.questionFiles     || []).forEach(f => { if (f.id) snap.aFiles[f.id] = { assignment_id: a.id, category: 'question', name: f.name, data: f.data, type: f.type || '' }; });
-      (a.questionLinks     || []).forEach(l => { if (l.id) snap.aLinks[l.id] = { assignment_id: a.id, category: 'question', url: l.url }; });
-      (a.folderAttachments || []).forEach(f => { if (f.id) snap.aFiles[f.id] = { assignment_id: a.id, category: 'folder',   name: f.name, data: f.data, type: f.type || '' }; });
-      (a.folderLinks       || []).forEach(l => { if (l.id) snap.aLinks[l.id] = { assignment_id: a.id, category: 'folder',   url: l.url }; });
-      (a.tasks || []).forEach((t, ti) => {
-        snap.tasks[t.id] = { assignment_id: a.id, label: t.label || '', done: !!t.done, position: ti };
-        (t.links  || []).forEach(l => { if (l.id) snap.tLinks[l.id]  = { task_id: t.id, url: l.url }; });
-        (t.photos || []).forEach(p => { if (p.id) snap.tPhotos[p.id] = { task_id: t.id, data: p.data }; });
-      });
-    });
-    (s.exams || []).forEach((f, fi) => {
-      snap.examFolders[f.id] = { subject_id: s.id, exam_type: f.examType || 'quiz1', name: f.name, icon: f.icon || '📖', exam_date: f.examDate || null, exam_time: f.examTime || null, exam_room: f.examRoom || '', main_source: f.mainSource || '', ppt_link: f.pptLink || '', exam_collections: f.examCollections || '', notes: f.notes || '', position: fi };
-      (f.materiList || []).forEach((m, mi) => {
-        if (!m.id) return;
-        snap.examMaterials[m.id] = { folder_id: f.id, name: m.name || '', done: !!m.done, position: mi };
-        (m.links || []).forEach(l => { if (l.id) snap.mLinks[l.id] = { material_id: m.id, url: l.url }; });
-        (m.files || []).forEach(fl => { if (fl.id) snap.mFiles[fl.id] = { material_id: m.id, name: fl.name, data: fl.data, type: fl.type || '' }; });
-      });
-    });
-  });
-  examEvents.forEach(ev => {
-    snap.examEvents[ev.id] = { folder_id: ev.folderId, date: ev.date, time: ev.time || null, room: ev.room || '' };
-  });
-  return snap;
-}
-
-function _diffMaps(curr, prev) {
-  const upserts = [], deletes = [];
-  for (const [id, row] of Object.entries(curr)) {
-    if (!prev[id] || JSON.stringify(prev[id]) !== JSON.stringify(row)) upserts.push({ id, ...row });
-  }
-  for (const id of Object.keys(prev)) {
-    if (!curr[id]) deletes.push(id);
-  }
-  return { upserts, deletes };
-}
-
-async function _doSave() {
-  const curr = _buildSnap();
-  const prev = _snap || { subjects:{}, assignments:{}, tasks:{}, examFolders:{}, examMaterials:{}, examEvents:{}, aFiles:{}, aLinks:{}, tLinks:{}, tPhotos:{}, mLinks:{}, mFiles:{} };
-
-  const dS  = _diffMaps(curr.subjects,      prev.subjects);
-  const dA  = _diffMaps(curr.assignments,   prev.assignments);
-  const dT  = _diffMaps(curr.tasks,         prev.tasks);
-  const dEF = _diffMaps(curr.examFolders,   prev.examFolders);
-  const dEM = _diffMaps(curr.examMaterials, prev.examMaterials);
-  const dEE = _diffMaps(curr.examEvents,    prev.examEvents);
-  const dAF = _diffMaps(curr.aFiles,        prev.aFiles);
-  const dAL = _diffMaps(curr.aLinks,        prev.aLinks);
-  const dTL = _diffMaps(curr.tLinks,        prev.tLinks);
-  const dTP = _diffMaps(curr.tPhotos,       prev.tPhotos);
-  const dML = _diffMaps(curr.mLinks,        prev.mLinks);
-  const dMF = _diffMaps(curr.mFiles,        prev.mFiles);
-
-  const hasChanges = [dS,dA,dT,dEF,dEM,dEE,dAF,dAL,dTL,dTP,dML,dMF]
-    .some(d => d.upserts.length || d.deletes.length);
-  if (!hasChanges) { _saveLocalBackup(); return true; }
-
-  try {
-    // Delete leaf → root (respects FK constraints; CASCADE handles orphans)
-    await Promise.all([
-      ...dTP.deletes.map(id => _sbDelete('task_photos',          `id=eq.${id}`)),
-      ...dTL.deletes.map(id => _sbDelete('task_links',           `id=eq.${id}`)),
-      ...dAF.deletes.map(id => _sbDelete('assignment_files',     `id=eq.${id}`)),
-      ...dAL.deletes.map(id => _sbDelete('assignment_links',     `id=eq.${id}`)),
-      ...dMF.deletes.map(id => _sbDelete('exam_material_files',  `id=eq.${id}`)),
-      ...dML.deletes.map(id => _sbDelete('exam_material_links',  `id=eq.${id}`)),
-    ]);
-    await Promise.all([
-      ...dT.deletes.map(id  => _sbDelete('tasks',          `id=eq.${id}`)),
-      ...dEM.deletes.map(id => _sbDelete('exam_materials', `id=eq.${id}`)),
-      ...dEE.deletes.map(id => _sbDelete('exam_events',    `id=eq.${id}`)),
-    ]);
-    await Promise.all([
-      ...dA.deletes.map(id  => _sbDelete('assignments',  `id=eq.${id}`)),
-      ...dEF.deletes.map(id => _sbDelete('exam_folders', `id=eq.${id}`)),
-    ]);
-    await Promise.all(dS.deletes.map(id => _sbDelete('subjects', `id=eq.${id}`)));
-
-    // Upsert root → leaf (respects FK constraints)
-    if (dS.upserts.length)  await Promise.all(dS.upserts.map(r  => _sbUpsert('subjects',      r)));
-    if (dA.upserts.length || dEF.upserts.length) {
-      await Promise.all([
-        ...dA.upserts.map(r  => _sbUpsert('assignments',  r)),
-        ...dEF.upserts.map(r => _sbUpsert('exam_folders', r)),
-      ]);
-    }
-    await Promise.all([
-      ...dT.upserts.map(r  => _sbUpsert('tasks',          r)),
-      ...dEM.upserts.map(r => _sbUpsert('exam_materials', r)),
-      ...dEE.upserts.map(r => _sbUpsert('exam_events',    r)),
-    ]);
-    await Promise.all([
-      ...dAF.upserts.map(r => _sbUpsert('assignment_files',    r)),
-      ...dAL.upserts.map(r => _sbUpsert('assignment_links',    r)),
-      ...dTL.upserts.map(r => _sbUpsert('task_links',          r)),
-      ...dTP.upserts.map(r => _sbUpsert('task_photos',         r)),
-      ...dMF.upserts.map(r => _sbUpsert('exam_material_files', r)),
-      ...dML.upserts.map(r => _sbUpsert('exam_material_links', r)),
-    ]);
-
-    _snap = curr;
-    _saveLocalBackup();
-    return true;
-  } catch(e) {
-    console.error('save error:', e);
-    _showSaveError('save failed! 😰');
-    return false;
-  }
-}
-
-function _showSaveError(msg) {
-  const ind = document.getElementById('save-indicator');
-  if (!ind) return;
-  ind.textContent = msg;
-  ind.style.background = '#fde8e8'; ind.style.color = '#e05555'; ind.style.borderColor = '#f9b0b0';
-  ind.classList.add('show');
-  clearTimeout(ind._t);
-  ind._t = setTimeout(() => {
-    ind.classList.remove('show');
-    ind.textContent = 'saving~ 🎀';
-    ind.style.background = ''; ind.style.color = ''; ind.style.borderColor = '';
-  }, 3000);
-}
-
-function save() {
-  const ind = document.getElementById('save-indicator');
-  if (ind) {
-    ind.textContent = 'saving~ 🎀';
-    ind.style.background = ''; ind.style.color = ''; ind.style.borderColor = '';
-    ind.classList.add('show');
-    clearTimeout(ind._t);
-    ind._t = setTimeout(() => ind.classList.remove('show'), 2200);
-  }
-  // Always back up to localStorage immediately so data is safe
-  // even if the tab closes before the debounced Supabase write fires.
-  _saveLocalBackup();
-  clearTimeout(_saveT);
-  _saveT = setTimeout(_doSave, 400);
-}
-
-window.addEventListener('beforeunload', () => {
-  // Flush any pending debounced save (best-effort; localStorage is already current)
-  clearTimeout(_saveT);
-  _doSave();
+// ── When to sync, besides save() ─────────────────────────────────
+window.addEventListener('online', () => _sync());
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { if (_connected && _hasPending()) { clearTimeout(_saveT); _sync(); } }
+  else _sync(Date.now() - _lastPull > 60000);   // pick up edits made on another device
 });
+// Pending edits are safe on this device, so only warn when even that failed
+window.addEventListener('beforeunload', e => { if (!_localOk && _hasPending()) e.preventDefault(); });
 
 /* ═══════════════════════════════════════════════
    HELPERS
@@ -453,7 +617,10 @@ const findEF  = fid => { for (const s of subjects) for (const f of (s.exams || [
 function readFilesAsDataURL(inputEl, onFile) {
   Array.from(inputEl.files).forEach(file => {
     const r = new FileReader();
+    _reading++;
     r.onload = e => onFile({ id: uid(), name: file.name, data: e.target.result, type: file.type });
+    r.onerror = () => alert(`Could not read "${file.name}" 🥺`);
+    r.onloadend = () => { _reading--; };
     r.readAsDataURL(file);
   });
   inputEl.value = '';
@@ -695,15 +862,25 @@ function openMoveModal(type, sid, id) {
 /* ═══════════════════════════════════════════════
    DUPLICATE
 ═══════════════════════════════════════════════ */
-function dupHW(sid, aid) {
+// Every nested task, link and file needs its own id: ids are primary keys in
+// Supabase, so a copy that shares them takes them away from the original.
+async function _cloneForDup(sub) {
+  const files = []; _eachFile([sub], (f, def) => files.push([f, def]));
+  for (const [f, def] of files) if (!f.data) f.data = await _getFile(def, f.id);
+  return JSON.parse(JSON.stringify(sub), function(k, v) { if (v && typeof v === 'object' && v.id) v.id = uid(); return v; });
+}
+const _dupFailed = e => { console.error('duplicate error:', e); alert('Could not copy the attached files right now~ try again when you are online 🥺'); };
+async function dupHW(sid, aid) {
   const s = getSub(sid); const a = getHW(sid, aid); if (!s || !a) return;
-  const d = _normalizeAssignment(JSON.parse(JSON.stringify(a)));
+  let c; try { c = await _cloneForDup({ assignments: [a] }); } catch (e) { return _dupFailed(e); }
+  const d = _normalizeAssignment(c.assignments[0]);
   d.id = uid(); d.name = 'Copy of ' + d.name; d.createdAt = iso();
   s.assignments.push(d); save(); renderSidebar();
 }
-function dupEF(sid, fid) {
+async function dupEF(sid, fid) {
   const s = getSub(sid); const f = getEF(sid, fid); if (!s || !f) return;
-  const d = _normalizeExamFolder(JSON.parse(JSON.stringify(f)));
+  let c; try { c = await _cloneForDup({ exams: [f] }); } catch (e) { return _dupFailed(e); }
+  const d = _normalizeExamFolder(c.exams[0]);
   d.id = uid(); d.name = 'Copy of ' + d.name;
   s.exams.push(d); save(); renderSidebar();
 }
@@ -1048,7 +1225,7 @@ function _renderChips(cid, files, links, onFileDel, onLinkDel) {
     const img = f.type && f.type.startsWith('image/');
     const chip = document.createElement('div'); chip.className = 'file-chip'; chip.title = 'click to open';
     chip.innerHTML = `<span>${img?'🖼️':fileIcon(f.name)}</span><span class="chip-name">${esc(f.name)}</span><button class="chip-del">✕</button>`;
-    chip.addEventListener('click', e => { if (e.target.classList.contains('chip-del')) return; img ? openLightbox(f.data) : dlFile(f); });
+    chip.addEventListener('click', e => { if (e.target.classList.contains('chip-del')) return; _withFile(f, () => img ? openLightbox(f.data) : dlFile(f)); });
     chip.querySelector('.chip-del').addEventListener('click', e => { e.stopPropagation(); if (onFileDel) askDelete('delete file?', `<strong>"${esc(f.name)}"</strong>`, () => onFileDel(i)); });
     c.appendChild(chip);
   });
